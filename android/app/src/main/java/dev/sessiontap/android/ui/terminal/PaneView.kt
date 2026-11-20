@@ -171,6 +171,93 @@ fun rememberPaneViewState(fit: Boolean) = remember(fit) { PaneViewState(fit) }
 /** Size label for the chip: real pane size plus the current font mode. */
 fun sizeLabel(cols: Int, rows: Int, fit: Boolean): String = "$cols×$rows · ${if (fit) "fit" else "${READ_SIZE.value.roundToInt()}sp"}"
 
+/** One call to Termux's [TerminalRenderer.render], which always draws `emulator.rows` lines from [topRow]. */
+internal data class RenderSlice(
+    val topRow: Int,
+    /** Vertical offset from `top` (where external row `-rowsUp` starts). */
+    val offsetY: Float,
+    /** Vertical clip height in px, or null when the live pass draws all `rows` lines unclipped. */
+    val clipHeight: Float?,
+)
+
+/** Vertical layout and visible render passes for a pane of `rows` lines plus scrollback. */
+internal data class PaneVerticalLayout(
+    val maxScroll: Float,
+    val scrollPx: Float,
+    val rowsUp: Int,
+    /** Y of external row `-rowsUp` in viewport coordinates. */
+    val top: Float,
+    val slices: List<RenderSlice>,
+)
+
+/**
+ * Computes vertical scroll bounds and non-overlapping render slices covering
+ * `[-rowsUp, rows - 1]`. Every slice keeps `topRow <= 0` so Termux's
+ * `TerminalBuffer.externalToInternalRow` stays in bounds while covering the
+ * entire viewport even when `rows * lineH < viewH`.
+ */
+internal fun paneVerticalLayout(
+    rows: Int,
+    scrollbackRows: Int,
+    lineH: Float,
+    viewH: Float,
+    scrollPx: Float,
+): PaneVerticalLayout {
+    if (rows <= 0 || lineH <= 0f) {
+        return PaneVerticalLayout(maxScroll = 0f, scrollPx = 0f, rowsUp = 0, top = viewH, slices = emptyList())
+    }
+    val scrollback = scrollbackRows.coerceAtLeast(0)
+    val maxScroll = ((rows + scrollback) * lineH - viewH).coerceAtLeast(0f)
+    val clampedScroll = scrollPx.coerceIn(0f, maxScroll)
+    val rowsUp = ceil((viewH + clampedScroll) / lineH - rows).toInt().coerceIn(0, scrollback)
+    val top = viewH - (rows + rowsUp) * lineH + clampedScroll
+    val slices = buildList {
+        var r = -rowsUp
+        while (r < 0) {
+            val count = minOf(rows, -r)
+            val offsetY = (r + rowsUp) * lineH
+            val sliceHeight = count * lineH
+            val y0 = top + offsetY
+            if (y0 >= viewH) break
+            if (y0 + sliceHeight > 0f) {
+                add(RenderSlice(topRow = r, offsetY = offsetY, clipHeight = sliceHeight))
+            }
+            r += rows
+        }
+        val liveOffsetY = rowsUp * lineH
+        val liveY0 = top + liveOffsetY
+        if (liveY0 < viewH && liveY0 + rows * lineH > 0f) {
+            add(RenderSlice(topRow = 0, offsetY = liveOffsetY, clipHeight = null))
+        }
+    }
+    return PaneVerticalLayout(
+        maxScroll = maxScroll,
+        scrollPx = clampedScroll,
+        rowsUp = rowsUp,
+        top = top,
+        slices = slices,
+    )
+}
+
+/** Renders all visible [layout] slices onto [canvas], assumed already translated to `(padPx - offsetX, layout.top)`. */
+internal fun renderPaneSlices(
+    canvas: android.graphics.Canvas,
+    renderer: TerminalRenderer,
+    emu: com.termux.terminal.TerminalEmulator,
+    layout: PaneVerticalLayout,
+    clipRightPx: Float,
+) {
+    for (slice in layout.slices) {
+        canvas.save()
+        canvas.translate(0f, slice.offsetY)
+        if (slice.clipHeight != null) {
+            canvas.clipRect(0f, 0f, clipRightPx, slice.clipHeight)
+        }
+        renderer.render(emu, canvas, slice.topRow, -1, -1, -1, -1)
+        canvas.restore()
+    }
+}
+
 
 /** Selection gesture timing (design 13, gesture rules). */
 private const val LONG_PRESS_MS = 450L
@@ -231,9 +318,9 @@ fun PaneView(
         val selPaint = remember(textPx.roundToInt(), typeface) { glyphPaint(typeface, textPx.roundToInt().coerceAtLeast(1).toFloat()) }
         val lineH = renderer.fontLineSpacing.toFloat()
         val paneW = cols * renderer.fontWidth + 2 * padPx
-        val paneH = emulator.rows * lineH
         val maxX = (paneW - viewW).coerceAtLeast(0f)
-        val maxScroll = emulator.scrollbackRows * lineH + (paneH - viewH).coerceAtLeast(0f)
+        val layout = paneVerticalLayout(emulator.rows, emulator.scrollbackRows, lineH, viewH, view.scrollPx)
+        val maxScroll = layout.maxScroll
 
         // Output while scrolled up keeps the view still and counts the new lines.
         LaunchedEffect(tick.scrolled) {
@@ -255,12 +342,11 @@ fun PaneView(
             }
         }
         view.offsetX = view.offsetX.coerceIn(0f, maxX)
-        view.scrollPx = view.scrollPx.coerceIn(0f, maxScroll)
+        view.scrollPx = layout.scrollPx
         if (!view.scrolledUp) view.newLines = 0
 
-        val rows = emulator.rows
-        val rowsUp = ceil((viewH + view.scrollPx) / lineH - rows).toInt().coerceIn(0, emulator.scrollbackRows)
-        val top = viewH - (rows + rowsUp) * lineH + view.scrollPx
+        val rowsUp = layout.rowsUp
+        val top = layout.top
         val geo = PaneGeometry(renderer.fontWidth, lineH, padPx, view.offsetX, top, rowsUp)
         val geoState = rememberUpdatedState(geo)
         val buffer = emulator.emulator?.let { TermuxSelBuffer(it.screen, it.mColumns, it.mRows) }
@@ -409,7 +495,7 @@ fun PaneView(
                     val sel = view.selection
                     drawIntoCanvas { canvas ->
                         canvas.nativeCanvas.withTranslation(padPx - view.offsetX, top) {
-                            renderer.render(emu, this, -rowsUp, -1, -1, -1, -1)
+                            renderPaneSlices(this, renderer, emu, layout, paneW)
                             if (sel != null && buffer != null) drawHighlight(this, sel, buffer, renderer.fontWidth, lineH, rowsUp, selPaint)
                         }
                     }
