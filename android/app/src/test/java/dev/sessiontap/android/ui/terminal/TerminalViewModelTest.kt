@@ -6,7 +6,9 @@ import dev.sessiontap.android.net.Connection
 import dev.sessiontap.android.net.EndReason
 import dev.sessiontap.android.net.InputState
 import dev.sessiontap.android.net.RpcException
+import dev.sessiontap.android.net.ScrollDirection
 import dev.sessiontap.android.net.TerminalCursor
+import dev.sessiontap.android.net.TerminalErrors
 import dev.sessiontap.android.net.TerminalFrame
 import dev.sessiontap.android.net.TerminalHub
 import dev.sessiontap.android.net.TerminalInput
@@ -31,9 +33,11 @@ class FakeTerminalHub : TerminalHub {
     override val state = MutableStateFlow<ConnState>(ConnState.Live("hub:8932"))
     val opens = mutableListOf<Pair<String, String>>()
     val inputs = mutableListOf<TerminalInput>()
+    val scrolls = mutableListOf<Triple<ScrollDirection, Int, Pair<Int?, Int?>>>()
     val closes = mutableListOf<Long>()
     var openError: String? = null
     var inputError: String? = null
+    var scrollError: String? = null
     var inputAttempts = 0
     var kicks = 0
     lateinit var frames: Channel<TerminalFrame>
@@ -50,6 +54,11 @@ class FakeTerminalHub : TerminalHub {
         inputAttempts++
         inputError?.let { throw RpcException(it, it) }
         inputs += input
+    }
+
+    override suspend fun scrollTerminal(stream: TerminalStream, direction: ScrollDirection, steps: Int, col: Int?, row: Int?) {
+        scrollError?.let { throw RpcException(it, it) }
+        scrolls += Triple(direction, steps, col to row)
     }
 
     override suspend fun closeTerminal(stream: TerminalStream) {
@@ -446,5 +455,33 @@ class TerminalViewModelTest {
         runCurrent()
         assertEquals(listOf(TerminalInput.Keys(listOf("ctrl_c"))), hub.inputs)
         assertEquals(ModState.Latched, vm.mods.value.alt)
+    }
+
+    @Test
+    fun scrollWorksInWatchOnlyModeAndCoalescesSameDirection() = runTest {
+        scopes = listOf("read", "watch")
+        val vm = live(control = false)
+        vm.scroll(ScrollDirection.Up, 2, col = 10, row = 5)
+        vm.scroll(ScrollDirection.Up, 3, col = 12, row = 6)
+        vm.scroll(ScrollDirection.Down, 1, col = 12, row = 7)
+        runCurrent()
+        assertEquals(
+            listOf(
+                Triple(ScrollDirection.Up, 5, 12 to 6),
+                Triple(ScrollDirection.Down, 1, 12 to 7),
+            ),
+            hub.scrolls,
+        )
+        assertEquals(null, vm.error.value)
+    }
+
+    @Test
+    fun scrollRefusalIsSilentAndDoesNotSetError() = runTest {
+        val vm = live()
+        hub.scrollError = TerminalErrors.PANE_IN_MODE
+        vm.scroll(ScrollDirection.Up, 2)
+        runCurrent()
+        assertEquals(null, vm.error.value)
+        assertTrue(hub.scrolls.isEmpty())
     }
 }

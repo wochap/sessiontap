@@ -340,6 +340,12 @@ impl App {
         match input {
             TerminalInput::Keys(keys) => adapter.send_keys(&metadata, pid, keys),
             TerminalInput::Paste { text, enter } => adapter.paste(&metadata, pid, text, *enter),
+            TerminalInput::Scroll {
+                direction,
+                steps,
+                col,
+                row,
+            } => adapter.scroll(&metadata, pid, *direction, *steps, *col, *row),
         }
     }
 

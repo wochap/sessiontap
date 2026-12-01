@@ -346,6 +346,12 @@ sealed class TerminalFrame {
     data class Ended(val reason: EndReason) : TerminalFrame()
 }
 
+/** Direction of a `terminal.scroll` request. */
+enum class ScrollDirection(val wire: String) {
+    Up("up"),
+    Down("down"),
+}
+
 /** Body of one `terminal.input` request: named keys or characters, or a paste. */
 sealed interface TerminalInput {
     data class Keys(val keys: List<String>) : TerminalInput

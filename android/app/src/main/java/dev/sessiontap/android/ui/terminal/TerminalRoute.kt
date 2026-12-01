@@ -119,6 +119,7 @@ fun TerminalRoute(
             onFreeze = vm::freeze,
             onUnfreeze = vm::unfreeze,
             onCopyText = { copyText(context, it) },
+            onScroll = vm::scroll,
         ),
         contentPadding = contentPadding,
     )

@@ -143,8 +143,15 @@ class TerminalScreenTest {
         val r = com.termux.view.TerminalRenderer(px, typeface)
         val viewH = rule.onNodeWithTag("pane").fetchSemanticsNode().size.height
         val pad = with(rule.density) { 6.dp.toPx() }
+        val bottomPad = with(rule.density) { 10.dp.toPx() }
+        val paint = android.graphics.Paint().apply {
+            this.typeface = typeface
+            textSize = px.toFloat()
+            isAntiAlias = true
+        }
+        val bottomInset = rendererLineSpacingAndAscent(r, paint) + bottomPad
         val lineH = r.fontLineSpacing.toFloat()
-        return androidx.compose.ui.geometry.Offset(pad + (cell.col + 0.5f) * r.fontWidth, viewH - (rows - cell.row) * lineH + lineH / 2)
+        return androidx.compose.ui.geometry.Offset(pad + (cell.col + 0.5f) * r.fontWidth, viewH - bottomInset - (rows - cell.row) * lineH + lineH / 2)
     }
 
     private fun selectionText(): String? = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SelectionText)).fetchSemanticsNodes().firstOrNull()?.config?.get(SelectionText)
@@ -213,6 +220,38 @@ class TerminalScreenTest {
         rule.onNodeWithTag("pane").performTouchInput { longClick(cellCenter(Cell(0, 5))) }
         assertEquals("chose", selectionText())
         rule.onNodeWithTag("sel:copy").assertExists()
+    }
+
+    @Test
+    fun twoFingerVerticalDragSendsScrollEvenInWatchOnlyAndOneFingerDoesNot() {
+        val scrolls = mutableListOf<Pair<dev.sessiontap.android.net.ScrollDirection, Int>>()
+        show(
+            ui(state = live.copy(control = false)),
+            TerminalActions(onScroll = { dir, steps, _, _ -> scrolls += dir to steps }),
+        )
+        // 1-finger vertical drag stays local and never emits remote scroll.
+        rule.onNodeWithTag("pane").performTouchInput {
+            down(0, center)
+            moveBy(0, androidx.compose.ui.geometry.Offset(0f, 120f))
+            up(0)
+        }
+        assertTrue(scrolls.isEmpty())
+
+        // 2-finger parallel drag down emits natural scroll UP even in watch-only mode.
+        rule.onNodeWithTag("pane").performTouchInput {
+            val left = center - androidx.compose.ui.geometry.Offset(60f, 0f)
+            val right = center + androidx.compose.ui.geometry.Offset(60f, 0f)
+            down(0, left)
+            down(1, right)
+            repeat(5) {
+                moveBy(0, androidx.compose.ui.geometry.Offset(0f, 30f))
+                moveBy(1, androidx.compose.ui.geometry.Offset(0f, 30f))
+            }
+            up(0)
+            up(1)
+        }
+        assertTrue("expected remote scroll up events", scrolls.isNotEmpty())
+        assertTrue(scrolls.all { it.first == dev.sessiontap.android.net.ScrollDirection.Up })
     }
 
     @Test

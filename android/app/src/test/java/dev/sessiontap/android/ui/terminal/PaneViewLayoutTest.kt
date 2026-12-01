@@ -1,5 +1,6 @@
 package dev.sessiontap.android.ui.terminal
 
+import dev.sessiontap.android.net.ScrollDirection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -88,5 +89,65 @@ class PaneViewLayoutTest {
             layout.slices,
         )
         assertNull(layout.slices.firstOrNull { it.topRow == 0 })
+    }
+
+    @Test
+    fun bottomInsetReservesSpaceBelowLastLiveRow() {
+        // 40-row pane on a 1000px viewport with 40px bottom inset -> contentBottom = 960px
+        val layout = paneVerticalLayout(
+            rows = 40,
+            scrollbackRows = 0,
+            lineH = 20f,
+            viewH = 1000f,
+            scrollPx = 0f,
+            bottomInsetPx = 40f,
+        )
+        assertEquals(0f, layout.maxScroll, 0.01f)
+        // Live rows end at 960px (top = 960 - 800 = 160)
+        assertEquals(160f, layout.top, 0.01f)
+
+        // Tall 60-row pane (1200px) with 40px bottom inset -> maxScroll = 1200 - 960 = 240px
+        val tall = paneVerticalLayout(
+            rows = 60,
+            scrollbackRows = 0,
+            lineH = 20f,
+            viewH = 1000f,
+            scrollPx = 0f,
+            bottomInsetPx = 40f,
+        )
+        assertEquals(240f, tall.maxScroll, 0.01f)
+        assertEquals(-240f, tall.top, 0.01f)
+    }
+
+    @Test
+    fun twoFingerParallelVerticalDragLocksToScrollAndEmitsWheelSteps() {
+        val tracker = TwoFingerTracker(touchSlop = 12f, stepPx = 20f)
+        // Below touch slop: undecided
+        assertNull(tracker.onMove(prevDist = 200f, currDist = 201f, deltaCentroidY = 8f))
+        assertEquals(TwoFingerMode.Undecided, tracker.mode)
+        // Drag down past slop -> natural scroll UP (1 step at 24px / 20px)
+        assertEquals(
+            TwoFingerAction.Scroll(ScrollDirection.Up, 1),
+            tracker.onMove(prevDist = 201f, currDist = 202f, deltaCentroidY = 16f),
+        )
+        assertEquals(TwoFingerMode.Scroll, tracker.mode)
+        // Drag up 44px (residue was +4px -> -40px -> 2 steps Down)
+        assertEquals(
+            TwoFingerAction.Scroll(ScrollDirection.Down, 2),
+            tracker.onMove(prevDist = 202f, currDist = 202f, deltaCentroidY = -44f),
+        )
+    }
+
+    @Test
+    fun twoFingerPinchLocksToZoomAndNeverEmitsScroll() {
+        val tracker = TwoFingerTracker(touchSlop = 12f, stepPx = 20f)
+        val action = tracker.onMove(prevDist = 200f, currDist = 240f, deltaCentroidY = 5f)
+        assertEquals(TwoFingerMode.Pinch, tracker.mode)
+        assertTrue(action is TwoFingerAction.Zoom)
+        assertEquals(1.2f, (action as TwoFingerAction.Zoom).factor, 0.001f)
+        // Subsequent vertical jitter stays in Pinch mode
+        val next = tracker.onMove(prevDist = 240f, currDist = 264f, deltaCentroidY = 50f)
+        assertEquals(TwoFingerMode.Pinch, tracker.mode)
+        assertTrue(next is TwoFingerAction.Zoom)
     }
 }

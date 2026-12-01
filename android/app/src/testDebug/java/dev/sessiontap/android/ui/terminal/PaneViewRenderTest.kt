@@ -73,4 +73,48 @@ class PaneViewRenderTest {
         assertTrue("expected live bottom rows to be painted, not black", hasForegroundPixels(bitmap, bottomBandTop, viewH))
         bitmap.recycle()
     }
+
+    @Test
+    fun lastLiveRowRendersUnclippedAboveBottomPadding() {
+        val lines = (1..9).map { "LINE-%02d".format(it) } + listOf("gjpqy [auto] · [INSERT] · 95.0k")
+        val pane = PaneEmulator().apply {
+            reset(snapshot(lines.joinToString("\r\n"), cols = 40, rows = 10, cursor = TerminalCursor(0, 9)))
+        }
+        val emu = pane.emulator!!
+        val renderer = TerminalRenderer(24, Typeface.MONOSPACE)
+        val paint = android.graphics.Paint().apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 24f
+            isAntiAlias = true
+        }
+        val lineH = renderer.fontLineSpacing.toFloat()
+        val ascentPad = rendererLineSpacingAndAscent(renderer, paint)
+        val bottomPadPx = 20f
+        val bottomInsetPx = ascentPad + bottomPadPx
+        val viewH = (12 * lineH + bottomInsetPx).toInt()
+        val viewW = (40 * renderer.fontWidth).toInt().coerceAtLeast(300)
+        val layout = paneVerticalLayout(
+            rows = pane.rows,
+            scrollbackRows = pane.scrollbackRows,
+            lineH = lineH,
+            viewH = viewH.toFloat(),
+            scrollPx = 0f,
+            bottomInsetPx = bottomInsetPx,
+        )
+
+        val bitmap = Bitmap.createBitmap(viewW, viewH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(TerminalPalette.BACKGROUND)
+        canvas.save()
+        canvas.translate(0f, layout.top)
+        renderPaneSlices(canvas, renderer, emu, layout, viewW.toFloat())
+        canvas.restore()
+
+        val padStart = (viewH - bottomPadPx).toInt()
+        val lastRowTop = (padStart - lineH - ascentPad).toInt()
+        assertTrue("expected last row glyphs above bottom padding", hasForegroundPixels(bitmap, lastRowTop, padStart))
+        // Bottom padding strip stays clear so descenders are not clipped at viewH.
+        org.junit.Assert.assertFalse("expected bottom padding strip to remain clear", hasForegroundPixels(bitmap, padStart + 2, viewH))
+        bitmap.recycle()
+    }
 }

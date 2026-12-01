@@ -51,6 +51,7 @@ interface TerminalHub {
     val state: StateFlow<ConnState>
     suspend fun openTerminal(sourceId: String, invocationId: String): TerminalStream
     suspend fun sendInput(stream: TerminalStream, input: TerminalInput)
+    suspend fun scrollTerminal(stream: TerminalStream, direction: ScrollDirection, steps: Int, col: Int? = null, row: Int? = null)
     suspend fun closeTerminal(stream: TerminalStream)
     /** Retry now instead of waiting for the backoff. */
     fun kick()
@@ -147,6 +148,18 @@ class HubClient(
             }
         }
         conn.call("terminal.input", params)
+    }
+
+    override suspend fun scrollTerminal(stream: TerminalStream, direction: ScrollDirection, steps: Int, col: Int?, row: Int?) {
+        val conn = stream.conn.takeIf { it === current } ?: throw RpcException("offline", "hub is not connected")
+        val params = buildJsonObject {
+            put("stream", JsonPrimitive(stream.id))
+            put("direction", JsonPrimitive(direction.wire))
+            put("steps", JsonPrimitive(steps))
+            if (col != null) put("col", JsonPrimitive(col))
+            if (row != null) put("row", JsonPrimitive(row))
+        }
+        conn.call("terminal.scroll", params)
     }
 
     override suspend fun closeTerminal(stream: TerminalStream) {

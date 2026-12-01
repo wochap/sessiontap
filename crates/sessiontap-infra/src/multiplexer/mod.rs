@@ -7,7 +7,7 @@ use anyhow::Result;
 pub use sessiontap_core::domain::MultiplexerBackend;
 use sessiontap_core::{
     domain::{Capabilities, MultiplexerMetadata},
-    terminal::{Cursor, EndReason, Key},
+    terminal::{Cursor, EndReason, Key, ScrollDirection},
 };
 use std::{collections::BTreeMap, sync::Arc};
 pub use tmux::TmuxAdapter;
@@ -79,6 +79,17 @@ pub trait MultiplexerAdapter {
         process_pid: u32,
         text: &str,
         enter: bool,
+    ) -> Result<()>;
+    /// Scrolls a full-screen TUI application (mouse wheel when mouse reporting
+    /// is active, Up/Down on alternate screen without mouse, no-op otherwise).
+    fn scroll(
+        &self,
+        expected: &MultiplexerMetadata,
+        process_pid: u32,
+        direction: ScrollDirection,
+        steps: u8,
+        col: Option<u16>,
+        row: Option<u16>,
     ) -> Result<()>;
     fn pane_state(&self, expected: &MultiplexerMetadata, process_pid: u32) -> Result<PaneState>;
     fn capabilities(&self, present: bool) -> Capabilities {

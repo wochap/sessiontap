@@ -116,6 +116,7 @@ import dev.sessiontap.android.domain.KeyLayout
 import dev.sessiontap.android.domain.KeySpec
 import dev.sessiontap.android.net.InputUnavailable
 import dev.sessiontap.android.net.ReasonKind
+import dev.sessiontap.android.net.ScrollDirection
 import dev.sessiontap.android.net.TerminalKeys
 import dev.sessiontap.android.ui.components.PrimaryButton
 import dev.sessiontap.android.ui.components.RunningArc
@@ -185,6 +186,8 @@ data class TerminalActions(
     val onUnfreeze: () -> Unit = {},
     /** Selected text to put on the clipboard. */
     val onCopyText: (String) -> Unit = {},
+    /** Two-finger vertical drag: remote scroll without snapping local scrollback. */
+    val onScroll: (direction: ScrollDirection, steps: Int, col: Int, row: Int) -> Unit = { _, _, _, _ -> },
 )
 
 /** How long "Copied · N lines" shows. */
@@ -245,10 +248,17 @@ fun TerminalScreen(
                 phase == TerminalPhase.Opening -> OpeningPane(ui.hubName)
                 phase is TerminalPhase.Error -> ErrorPane(phase.kind, ui, actions)
                 else -> {
-                    PaneView(emulator, tick, view, dimmed = phase is TerminalPhase.Ended, onCopy = { text, lines ->
-                        actions.onCopyText(text)
-                        copied = lines
-                    })
+                    PaneView(
+                        emulator = emulator,
+                        tick = tick,
+                        view = view,
+                        dimmed = phase is TerminalPhase.Ended,
+                        onCopy = { text, lines ->
+                            actions.onCopyText(text)
+                            copied = lines
+                        },
+                        onScroll = actions.onScroll,
+                    )
                     Overlay(ui, phase, view, ime)
                     val pill = view.scrolledUp || (view.selecting && ui.heldLines > 0)
                     if (pill) JumpPill(view.newLines + if (view.selecting) ui.heldLines else 0) { view.jumpToLive() }

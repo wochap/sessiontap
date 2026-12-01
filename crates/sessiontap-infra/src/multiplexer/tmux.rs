@@ -5,7 +5,7 @@ use crate::process::{parent_pid, terminal_foreground_pgid};
 use anyhow::{Context, Result, bail};
 use sessiontap_core::{
     domain::{MultiplexerBackend, MultiplexerMetadata},
-    terminal::{Key, KeyBase, Mods, NamedKey},
+    terminal::{Key, KeyBase, Mods, NamedKey, ScrollDirection},
 };
 use std::{
     env,
@@ -177,6 +177,59 @@ impl MultiplexerAdapter for TmuxAdapter {
         Ok(())
     }
 
+    fn scroll(
+        &self,
+        expected: &MultiplexerMetadata,
+        process_pid: u32,
+        direction: ScrollDirection,
+        steps: u8,
+        col: Option<u16>,
+        row: Option<u16>,
+    ) -> Result<()> {
+        self.validate(expected, process_pid)?;
+        let raw = Self::query(
+            &expected.socket,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &expected.pane_id,
+                "#{mouse_any_flag} #{mouse_sgr_flag} #{alternate_on} #{pane_width} #{pane_height}",
+            ],
+        )?;
+        let fields: Vec<_> = raw.split_whitespace().collect();
+        let [mouse_any, mouse_sgr, alternate, width, height] = fields.as_slice() else {
+            bail!("unexpected tmux scroll mode metadata: {raw}");
+        };
+        let mouse_any = *mouse_any != "0";
+        let mouse_sgr = *mouse_sgr != "0";
+        let alternate = *alternate != "0";
+        if mouse_any {
+            let width: u16 = width.parse().unwrap_or(1).max(1);
+            let height: u16 = height.parse().unwrap_or(1).max(1);
+            let col = col.unwrap_or_else(|| width.div_ceil(2)).clamp(1, width);
+            let row = row.unwrap_or_else(|| height.div_ceil(2)).clamp(1, height);
+            let bytes = encode_wheel(direction, mouse_sgr, col, row, steps);
+            let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut args: Vec<&str> = Vec::with_capacity(4 + hex.len());
+            args.extend(["send-keys", "-H", "-t", &expected.pane_id]);
+            args.extend(hex.iter().map(String::as_str));
+            Self::run(&expected.socket, &args)?;
+        } else if alternate {
+            let key = match direction {
+                ScrollDirection::Up => "Up",
+                ScrollDirection::Down => "Down",
+            };
+            let mut args: Vec<&str> = Vec::with_capacity(3 + usize::from(steps));
+            args.extend(["send-keys", "-t", &expected.pane_id]);
+            for _ in 0..steps {
+                args.push(key);
+            }
+            Self::run(&expected.socket, &args)?;
+        }
+        Ok(())
+    }
+
     fn pane_state(&self, expected: &MultiplexerMetadata, process_pid: u32) -> Result<PaneState> {
         self.validate(expected, process_pid)?;
         let pane_pid = expected.pane_pid.context("tmux pane PID unavailable")?;
@@ -218,6 +271,25 @@ fn key_name(key: NamedKey) -> String {
         NamedKey::Delete => "DC".into(),
         NamedKey::F(n) => format!("F{n}"),
     }
+}
+
+/// Encodes `steps` mouse wheel sequences in SGR 1006 or legacy X10 format.
+fn encode_wheel(direction: ScrollDirection, sgr: bool, col: u16, row: u16, steps: u8) -> Vec<u8> {
+    let code: u8 = match direction {
+        ScrollDirection::Up => 64,
+        ScrollDirection::Down => 65,
+    };
+    let mut out = Vec::new();
+    for _ in 0..steps {
+        if sgr {
+            out.extend_from_slice(format!("\x1b[<{code};{col};{row}M").as_bytes());
+        } else {
+            let c = col.min(223) as u8;
+            let r = row.min(223) as u8;
+            out.extend_from_slice(&[0x1b, b'[', b'M', code + 32, c + 32, r + 32]);
+        }
+    }
+    out
 }
 
 /// The `send-keys` argument for a key: a tmux key name with `C-`/`M-`
@@ -553,5 +625,79 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn scroll_sends_sgr_wheel_when_mouse_sgr_enabled() {
+        let command = format!("printf '\\033[?1000h\\033[?1006h'; {ECHO_INPUT}");
+        let Some(server) = Server::start("scroll_sgr", 80, 24, &command) else {
+            return;
+        };
+        let (metadata, pid) = server.metadata("sessiontap-test:0.0");
+        server.wait_for(&metadata.pane_id, "ready");
+        TmuxAdapter
+            .scroll(&metadata, pid, ScrollDirection::Up, 2, Some(15), Some(7))
+            .unwrap();
+        let captured = server.wait_for(&metadata.pane_id, "^[[<64;15;7M^[[<64;15;7M");
+        assert!(captured.contains("^[[<64;15;7M^[[<64;15;7M"));
+    }
+
+    #[test]
+    fn scroll_sends_x10_wheel_when_legacy_mouse_enabled() {
+        let command = format!("printf '\\033[?1000h'; {ECHO_INPUT}");
+        let Some(server) = Server::start("scroll_x10", 80, 24, &command) else {
+            return;
+        };
+        let (metadata, pid) = server.metadata("sessiontap-test:0.0");
+        server.wait_for(&metadata.pane_id, "ready");
+        // col=10 -> 42 ('*'), row=5 -> 37 ('%'), down=65+32=97 ('a')
+        TmuxAdapter
+            .scroll(&metadata, pid, ScrollDirection::Down, 1, Some(10), Some(5))
+            .unwrap();
+        let captured = server.wait_for(&metadata.pane_id, "^[[Ma*%");
+        assert!(captured.contains("^[[Ma*%"));
+    }
+
+    #[test]
+    fn scroll_sends_arrows_in_alternate_screen_without_mouse() {
+        let command = format!("printf '\\033[?1049h'; {ECHO_INPUT}");
+        let Some(server) = Server::start("scroll_alt", 80, 24, &command) else {
+            return;
+        };
+        let (metadata, pid) = server.metadata("sessiontap-test:0.0");
+        server.wait_for(&metadata.pane_id, "ready");
+        TmuxAdapter
+            .scroll(&metadata, pid, ScrollDirection::Down, 2, None, None)
+            .unwrap();
+        let captured = server.wait_for(&metadata.pane_id, "^[[B^[[B");
+        assert!(captured.contains("^[[B^[[B"));
+    }
+
+    #[test]
+    fn scroll_is_noop_in_normal_shell() {
+        let Some(server) = Server::start("scroll_noop", 80, 24, ECHO_INPUT) else {
+            return;
+        };
+        let (metadata, pid) = server.metadata("sessiontap-test:0.0");
+        server.wait_for(&metadata.pane_id, "ready");
+        TmuxAdapter
+            .scroll(&metadata, pid, ScrollDirection::Up, 3, None, None)
+            .unwrap();
+        // Send a sentinel character after scroll so we confirm nothing preceded it.
+        TmuxAdapter
+            .send_keys(&metadata, pid, &[Key::char('Z')])
+            .unwrap();
+        let captured = server.wait_for(&metadata.pane_id, "Z");
+        assert!(!captured.contains("^[["));
+        assert_eq!(
+            server.tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &metadata.pane_id,
+                "#{pane_in_mode}"
+            ]),
+            "0"
+        );
     }
 }

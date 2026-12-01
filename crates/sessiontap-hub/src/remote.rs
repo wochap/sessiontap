@@ -666,7 +666,7 @@ fn device_request(connection: &Connection, id: Value, method: &str, params: &Val
         "hub.info" => None,
         "listen" => Some(Scope::Read),
         "forget" => Some(Scope::Manage),
-        "terminal.open" | "terminal.close" => Some(Scope::Watch),
+        "terminal.open" | "terminal.close" | "terminal.scroll" => Some(Scope::Watch),
         "terminal.input" => Some(Scope::Control),
         _ => {
             return Dispatch::Respond(error_response(
@@ -697,6 +697,7 @@ fn device_request(connection: &Connection, id: Value, method: &str, params: &Val
         }
         "terminal.open" => terminal_open(connection, id, params),
         "terminal.input" => terminal_input(connection, id, params),
+        "terminal.scroll" => terminal_scroll(connection, id, params),
         "terminal.close" => terminal_close(connection, id, params),
         _ => Dispatch::Respond(forget(connection, id, params)),
     }
@@ -770,6 +771,38 @@ fn terminal_input(connection: &Connection, id: Value, params: &Value) -> Dispatc
         }
     };
     let input = match serde_json::from_value(input) {
+        Ok(input) => input,
+        Err(error) => {
+            return Dispatch::Respond(error_response(id, "bad_request", &error.to_string()));
+        }
+    };
+    match connection
+        .hub
+        .relay
+        .input(connection.handle.id, stream, input)
+    {
+        Ok(pending) => Dispatch::Terminal(id, TerminalWait::Input(pending)),
+        Err(error) => Dispatch::Respond(relay_error(id, &error)),
+    }
+}
+
+/// Forwards `terminal.scroll` for a stream this connection opened. Available
+/// under `watch` scope so read-only viewers can scroll full-screen TUIs.
+fn terminal_scroll(connection: &Connection, id: Value, params: &Value) -> Dispatch {
+    let Some(stream) = stream_param(params) else {
+        return Dispatch::Respond(error_response(
+            id,
+            "bad_request",
+            "terminal.scroll needs a stream",
+        ));
+    };
+    let mut scroll = serde_json::Map::new();
+    for key in ["direction", "steps", "col", "row"] {
+        if let Some(value) = params.get(key) {
+            scroll.insert(key.into(), value.clone());
+        }
+    }
+    let input = match serde_json::from_value(json!({"scroll": scroll})) {
         Ok(input) => input,
         Err(error) => {
             return Dispatch::Respond(error_response(id, "bad_request", &error.to_string()));

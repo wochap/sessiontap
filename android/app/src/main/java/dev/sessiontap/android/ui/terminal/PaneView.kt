@@ -9,7 +9,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -79,6 +78,7 @@ import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.regular.Copy
 import com.termux.view.TerminalRenderer
+import dev.sessiontap.android.net.ScrollDirection
 import dev.sessiontap.android.ui.theme.Mono
 import dev.sessiontap.android.ui.theme.St
 import kotlinx.coroutines.launch
@@ -190,11 +190,77 @@ internal data class PaneVerticalLayout(
     val slices: List<RenderSlice>,
 )
 
+/** Extra dark breathing room below the last rendered terminal row. */
+private val BOTTOM_PAD = 10.dp
+
+/** Minimum vertical drag per remote scroll wheel step. */
+private val SCROLL_STEP_MIN = 20.dp
+
+internal enum class TwoFingerMode { Undecided, Pinch, Scroll }
+
+internal sealed interface TwoFingerAction {
+    data class Zoom(val factor: Float) : TwoFingerAction
+    data class Scroll(val direction: ScrollDirection, val steps: Int) : TwoFingerAction
+}
+
+/**
+ * Disambiguates a two-finger gesture into either pinch-to-zoom or parallel
+ * vertical scroll, locking the mode once movement passes [touchSlop].
+ */
+internal class TwoFingerTracker(
+    private val touchSlop: Float,
+    private val stepPx: Float,
+) {
+    var mode: TwoFingerMode = TwoFingerMode.Undecided
+        private set
+    private var accumDist = 0f
+    private var accumY = 0f
+    private var scrollResidue = 0f
+
+    fun reset() {
+        mode = TwoFingerMode.Undecided
+        accumDist = 0f
+        accumY = 0f
+        scrollResidue = 0f
+    }
+
+    fun onMove(prevDist: Float, currDist: Float, deltaCentroidY: Float): TwoFingerAction? {
+        val dDist = currDist - prevDist
+        accumDist += dDist
+        accumY += deltaCentroidY
+        val wasUndecided = mode == TwoFingerMode.Undecided
+        if (wasUndecided) {
+            if (abs(accumY) < touchSlop && abs(accumDist) < touchSlop) return null
+            mode = if (abs(accumY) > abs(accumDist) * 1.2f) TwoFingerMode.Scroll else TwoFingerMode.Pinch
+            if (mode == TwoFingerMode.Scroll) scrollResidue = accumY
+        }
+        return when (mode) {
+            TwoFingerMode.Undecided -> null
+            TwoFingerMode.Pinch -> if (prevDist > 0f && currDist > 0f && currDist != prevDist) {
+                TwoFingerAction.Zoom(currDist / prevDist)
+            } else {
+                null
+            }
+            TwoFingerMode.Scroll -> {
+                if (!wasUndecided) scrollResidue += deltaCentroidY
+                val step = stepPx.coerceAtLeast(1f)
+                val count = (abs(scrollResidue) / step).toInt().coerceAtMost(TerminalViewModel.MAX_SCROLL_STEPS)
+                if (count <= 0) return null
+                val dir = if (scrollResidue > 0f) ScrollDirection.Up else ScrollDirection.Down
+                scrollResidue -= count * step * sign(scrollResidue)
+                TwoFingerAction.Scroll(dir, count)
+            }
+        }
+    }
+}
+
 /**
  * Computes vertical scroll bounds and non-overlapping render slices covering
  * `[-rowsUp, rows - 1]`. Every slice keeps `topRow <= 0` so Termux's
  * `TerminalBuffer.externalToInternalRow` stays in bounds while covering the
- * entire viewport even when `rows * lineH < viewH`.
+ * entire viewport even when `rows * lineH < viewH`. [bottomInsetPx] reserves
+ * space below `rows * lineH` for Termux's `fontLineSpacingAndAscent` offset
+ * and bottom padding so the last row is never clipped.
  */
 internal fun paneVerticalLayout(
     rows: Int,
@@ -202,15 +268,17 @@ internal fun paneVerticalLayout(
     lineH: Float,
     viewH: Float,
     scrollPx: Float,
+    bottomInsetPx: Float = 0f,
 ): PaneVerticalLayout {
+    val contentBottom = (viewH - bottomInsetPx.coerceAtLeast(0f)).coerceAtLeast(0f)
     if (rows <= 0 || lineH <= 0f) {
-        return PaneVerticalLayout(maxScroll = 0f, scrollPx = 0f, rowsUp = 0, top = viewH, slices = emptyList())
+        return PaneVerticalLayout(maxScroll = 0f, scrollPx = 0f, rowsUp = 0, top = contentBottom, slices = emptyList())
     }
     val scrollback = scrollbackRows.coerceAtLeast(0)
-    val maxScroll = ((rows + scrollback) * lineH - viewH).coerceAtLeast(0f)
+    val maxScroll = ((rows + scrollback) * lineH - contentBottom).coerceAtLeast(0f)
     val clampedScroll = scrollPx.coerceIn(0f, maxScroll)
-    val rowsUp = ceil((viewH + clampedScroll) / lineH - rows).toInt().coerceIn(0, scrollback)
-    val top = viewH - (rows + rowsUp) * lineH + clampedScroll
+    val rowsUp = ceil((contentBottom + clampedScroll) / lineH - rows).toInt().coerceIn(0, scrollback)
+    val top = contentBottom - (rows + rowsUp) * lineH + clampedScroll
     val slices = buildList {
         var r = -rowsUp
         while (r < 0) {
@@ -292,6 +360,7 @@ fun PaneView(
     dimmed: Boolean,
     modifier: Modifier = Modifier,
     onCopy: (text: String, lines: Int) -> Unit = { _, _ -> },
+    onScroll: (direction: ScrollDirection, steps: Int, col: Int, row: Int) -> Unit = { _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -301,6 +370,8 @@ fun PaneView(
     val ratio = remember(typeface) { advanceRatio(typeface) }
     val readPx = with(density) { READ_SIZE.toPx() }
     val padPx = with(density) { 6.dp.toPx() }
+    val bottomPadPx = with(density) { BOTTOM_PAD.toPx() }
+    val scrollStepMinPx = with(density) { SCROLL_STEP_MIN.toPx() }
     val reachPx = with(density) { HANDLE_REACH.toPx() }
     val hitPx = with(density) { HANDLE_HIT.toPx() }
     val edgePx = with(density) { EDGE_BAND.toPx() }
@@ -317,9 +388,10 @@ fun PaneView(
         val renderer = remember(textPx.roundToInt(), typeface) { TerminalRenderer(textPx.roundToInt().coerceAtLeast(1), typeface) }
         val selPaint = remember(textPx.roundToInt(), typeface) { glyphPaint(typeface, textPx.roundToInt().coerceAtLeast(1).toFloat()) }
         val lineH = renderer.fontLineSpacing.toFloat()
+        val bottomInsetPx = rendererLineSpacingAndAscent(renderer, selPaint) + bottomPadPx
         val paneW = cols * renderer.fontWidth + 2 * padPx
         val maxX = (paneW - viewW).coerceAtLeast(0f)
-        val layout = paneVerticalLayout(emulator.rows, emulator.scrollbackRows, lineH, viewH, view.scrollPx)
+        val layout = paneVerticalLayout(emulator.rows, emulator.scrollbackRows, lineH, viewH, view.scrollPx, bottomInsetPx)
         val maxScroll = layout.maxScroll
 
         // Output while scrolled up keeps the view still and counts the new lines.
@@ -352,6 +424,13 @@ fun PaneView(
         val buffer = emulator.emulator?.let { TermuxSelBuffer(it.screen, it.mColumns, it.mRows) }
         val bufferState = rememberUpdatedState(buffer)
         val maxScrollState = rememberUpdatedState(maxScroll)
+        val maxXState = rememberUpdatedState(maxX)
+        val fitPxState = rememberUpdatedState(fitPx)
+        val readPxState = rememberUpdatedState(readPx)
+        val lineHState = rememberUpdatedState(lineH)
+        val colsState = rememberUpdatedState(cols)
+        val rowsState = rememberUpdatedState(emulator.rows.coerceAtLeast(1))
+        val onScrollState = rememberUpdatedState(onScroll)
 
         fun tipOf(end: End, sel: PaneSelection, buf: SelBuffer, g: PaneGeometry): Offset {
             val cell = if (end == End.Start) buf.snapStart(sel.start) else buf.snapEnd(sel.end)
@@ -459,18 +538,67 @@ fun PaneView(
                         .alpha(if (dimmed) 0.5f else 1f)
                         .testTag("pane")
                         .semantics { stateDescription = sizeLabel(emulator.cols, emulator.rows, view.fit) }
-                        .pointerInput(maxX, maxScroll, fitPx, readPx) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                if (zoom != 1f) {
-                                    val px = ((if (view.fit) fitPx else view.customPx ?: readPx) * zoom).coerceIn(fitPx, maxOf(fitPx, readPx) * 2f)
-                                    view.fit = false
-                                    view.customPx = px
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                val slop = viewConfiguration.touchSlop
+                                var oneFingerDrag = false
+                                var oneFingerAccum = Offset.Zero
+                                var twoFingerSeen = false
+                                val tracker = TwoFingerTracker(slop, maxOf(lineHState.value, scrollStepMinPx))
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+                                    if (pressed.size >= 2) {
+                                        twoFingerSeen = true
+                                        val p0 = pressed[0]
+                                        val p1 = pressed[1]
+                                        val prevDist = (p0.previousPosition - p1.previousPosition).getDistance()
+                                        val currDist = (p0.position - p1.position).getDistance()
+                                        val deltaY = ((p0.position.y + p1.position.y) - (p0.previousPosition.y + p1.previousPosition.y)) / 2f
+                                        when (val action = tracker.onMove(prevDist, currDist, deltaY)) {
+                                            is TwoFingerAction.Zoom -> {
+                                                val fit = fitPxState.value
+                                                val read = readPxState.value
+                                                val px = ((if (view.fit) fit else view.customPx ?: read) * action.factor)
+                                                    .coerceIn(fit, maxOf(fit, read) * 2f)
+                                                view.fit = false
+                                                view.customPx = px
+                                            }
+                                            is TwoFingerAction.Scroll -> {
+                                                val centroid = (p0.position + p1.position) / 2f
+                                                val cell = geoState.value.cell(centroid.x, centroid.y)
+                                                val col = (cell.col + 1).coerceIn(1, colsState.value)
+                                                val row = (cell.row + 1).coerceIn(1, rowsState.value)
+                                                onScrollState.value(action.direction, action.steps, col, row)
+                                            }
+                                            null -> {}
+                                        }
+                                        if (tracker.mode != TwoFingerMode.Undecided) {
+                                            pressed.forEach { it.consume() }
+                                        }
+                                    } else if (!twoFingerSeen) {
+                                        val change = pressed[0]
+                                        val delta = change.positionChange()
+                                        if (!oneFingerDrag) {
+                                            oneFingerAccum += delta
+                                            if (oneFingerAccum.getDistance() > slop) {
+                                                oneFingerDrag = true
+                                            }
+                                        }
+                                        if (oneFingerDrag && delta != Offset.Zero) {
+                                            if (delta.x != 0f) {
+                                                view.offsetX = (view.offsetX - delta.x).coerceIn(0f, maxXState.value)
+                                                view.lastManualPan = System.currentTimeMillis()
+                                            }
+                                            if (delta.y != 0f) {
+                                                view.scrollPx = (view.scrollPx + delta.y).coerceIn(0f, maxScrollState.value)
+                                            }
+                                            change.consume()
+                                        }
+                                    }
                                 }
-                                if (pan.x != 0f) {
-                                    view.offsetX = (view.offsetX - pan.x).coerceIn(0f, maxX)
-                                    view.lastManualPan = System.currentTimeMillis()
-                                }
-                                if (pan.y != 0f) view.scrollPx = (view.scrollPx + pan.y).coerceIn(0f, maxScroll)
                             }
                         }
                         .pointerInput(Unit) {
@@ -522,6 +650,10 @@ fun PaneView(
         }
     }
 }
+
+/** Matches Termux's package-private `TerminalRenderer.mFontLineSpacingAndAscent`. */
+internal fun rendererLineSpacingAndAscent(renderer: TerminalRenderer, paint: Paint): Float =
+    (renderer.fontLineSpacing + ceil(paint.ascent().toDouble()).toInt()).toFloat().coerceAtLeast(0f)
 
 private fun glyphPaint(typeface: Typeface, size: Float) = Paint().apply {
     this.typeface = typeface

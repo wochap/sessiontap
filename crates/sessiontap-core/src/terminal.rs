@@ -304,7 +304,18 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-/// One input request: a non-empty key sequence, or a non-empty paste.
+/// Direction of a terminal scroll request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+/// Maximum number of wheel steps accepted in a single scroll request.
+pub const MAX_SCROLL_STEPS: u8 = 20;
+
+/// One input request: a non-empty key sequence, a non-empty paste, or a scroll.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", try_from = "RawTerminalInput")]
 pub enum TerminalInput {
@@ -313,6 +324,14 @@ pub enum TerminalInput {
         text: String,
         #[serde(default)]
         enter: bool,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        steps: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        col: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<u16>,
     },
 }
 
@@ -325,6 +344,14 @@ enum RawTerminalInput {
         #[serde(default)]
         enter: bool,
     },
+    Scroll {
+        direction: ScrollDirection,
+        steps: u8,
+        #[serde(default)]
+        col: Option<u16>,
+        #[serde(default)]
+        row: Option<u16>,
+    },
 }
 
 impl TryFrom<RawTerminalInput> for TerminalInput {
@@ -334,6 +361,17 @@ impl TryFrom<RawTerminalInput> for TerminalInput {
         let input = match raw {
             RawTerminalInput::Keys(keys) => Self::Keys(keys),
             RawTerminalInput::Paste { text, enter } => Self::Paste { text, enter },
+            RawTerminalInput::Scroll {
+                direction,
+                steps,
+                col,
+                row,
+            } => Self::Scroll {
+                direction,
+                steps,
+                col,
+                row,
+            },
         };
         input.validate()?;
         Ok(input)
@@ -341,11 +379,14 @@ impl TryFrom<RawTerminalInput> for TerminalInput {
 }
 
 impl TerminalInput {
-    /// Rejects an empty key sequence or empty paste text.
+    /// Rejects an empty key sequence, empty paste text, or out-of-range scroll steps.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Keys(keys) if keys.is_empty() => Err("empty key sequence".into()),
             Self::Paste { text, .. } if text.is_empty() => Err("empty paste text".into()),
+            Self::Scroll { steps, .. } if *steps == 0 || *steps > MAX_SCROLL_STEPS => Err(format!(
+                "scroll steps must be between 1 and {MAX_SCROLL_STEPS}"
+            )),
             _ => Ok(()),
         }
     }
@@ -524,10 +565,31 @@ mod tests {
             },
             json!({"paste": {"text": "a\nb", "enter": true}}),
         );
+        round_trip(
+            &TerminalInput::Scroll {
+                direction: ScrollDirection::Up,
+                steps: 3,
+                col: Some(12),
+                row: Some(8),
+            },
+            json!({"scroll": {"direction": "up", "steps": 3, "col": 12, "row": 8}}),
+        );
+        round_trip(
+            &TerminalInput::Scroll {
+                direction: ScrollDirection::Down,
+                steps: 1,
+                col: None,
+                row: None,
+            },
+            json!({"scroll": {"direction": "down", "steps": 1}}),
+        );
         for bad in [
             json!({"keys": []}),
             json!({"keys": ["nope"]}),
             json!({"paste": {"text": ""}}),
+            json!({"scroll": {"direction": "up", "steps": 0}}),
+            json!({"scroll": {"direction": "down", "steps": 21}}),
+            json!({"scroll": {"direction": "left", "steps": 1}}),
             json!({}),
         ] {
             assert!(

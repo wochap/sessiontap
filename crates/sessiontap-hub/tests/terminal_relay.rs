@@ -648,6 +648,91 @@ async fn foreign_streams_and_disconnects() {
 }
 
 #[tokio::test]
+async fn watch_only_device_can_scroll_and_validation_applies() {
+    let hub = start_hub(Options::default()).await;
+    let invocation = seed(&hub, "host");
+    let mut watcher = phone(&hub, &paired(&hub, &["watch"])).await;
+    let mut reader = phone(&hub, &paired(&hub, &["read"])).await;
+    let mut other = phone(&hub, &paired(&hub, &["watch"])).await;
+    let mut source = bound_source(&hub, "host", None).await;
+    let stream = open_stream(&mut watcher, &mut source, 1, &invocation).await;
+
+    // Watch-only device can scroll its own stream.
+    watcher
+        .send(Message::text(
+            json!({
+                "id": 2,
+                "method": "terminal.scroll",
+                "params": {"stream": stream, "direction": "up", "steps": 3, "col": 10, "row": 5}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let RelayRequest::Input {
+        req,
+        stream: s,
+        input,
+    } = source_request(&mut source).await
+    else {
+        panic!("expected forwarded scroll input");
+    };
+    assert_eq!(s, stream);
+    assert_eq!(
+        input,
+        sessiontap_core::terminal::TerminalInput::Scroll {
+            direction: sessiontap_core::terminal::ScrollDirection::Up,
+            steps: 3,
+            col: Some(10),
+            row: Some(5),
+        }
+    );
+    send_source(&mut source, &RelayMessage::InputResult { req, code: None }).await;
+    let ok: serde_json::Value = serde_json::from_str(
+        &timeout(WAIT, watcher.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok["id"], 2);
+    assert!(ok.get("result").is_some());
+
+    // Read-only device is forbidden.
+    let denied = call(
+        &mut reader,
+        1,
+        "terminal.scroll",
+        json!({"stream": stream, "direction": "up", "steps": 1}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "forbidden");
+
+    // Foreign watcher cannot scroll another connection's stream.
+    let foreign = call(
+        &mut other,
+        1,
+        "terminal.scroll",
+        json!({"stream": stream, "direction": "down", "steps": 1}),
+    )
+    .await;
+    assert_eq!(foreign["error"]["code"], "forbidden");
+
+    // Invalid steps or missing direction -> bad_request.
+    for bad in [
+        json!({"stream": stream, "direction": "up", "steps": 0}),
+        json!({"stream": stream, "direction": "down", "steps": 21}),
+        json!({"stream": stream, "steps": 1}),
+    ] {
+        let resp = call(&mut watcher, 3, "terminal.scroll", bad).await;
+        assert_eq!(resp["error"]["code"], "bad_request");
+    }
+}
+
+#[tokio::test]
 async fn revoke_releases_streams_before_returning() {
     let hub = start_hub(Options::default()).await;
     let invocation = seed(&hub, "host");

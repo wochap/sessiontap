@@ -42,6 +42,17 @@ impl MultiplexerAdapter for NoMultiplexer {
     fn paste(&self, _: &MultiplexerMetadata, _: u32, _: &str, _: bool) -> Result<()> {
         bail!("no multiplexer")
     }
+    fn scroll(
+        &self,
+        _: &MultiplexerMetadata,
+        _: u32,
+        _: sessiontap_core::terminal::ScrollDirection,
+        _: u8,
+        _: Option<u16>,
+        _: Option<u16>,
+    ) -> Result<()> {
+        bail!("no multiplexer")
+    }
     fn pane_state(&self, _: &MultiplexerMetadata, _: u32) -> Result<PaneState> {
         bail!("no multiplexer")
     }

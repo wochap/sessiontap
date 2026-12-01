@@ -138,6 +138,25 @@ impl MultiplexerAdapter for Fake {
         self.sent.lock().unwrap().push(text.into());
         Ok(())
     }
+    fn scroll(
+        &self,
+        _: &MultiplexerMetadata,
+        _: u32,
+        direction: sessiontap_core::terminal::ScrollDirection,
+        steps: u8,
+        col: Option<u16>,
+        row: Option<u16>,
+    ) -> Result<()> {
+        let dir = match direction {
+            sessiontap_core::terminal::ScrollDirection::Up => "up",
+            sessiontap_core::terminal::ScrollDirection::Down => "down",
+        };
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("scroll:{dir}:{steps}:{col:?}:{row:?}"));
+        Ok(())
+    }
     fn pane_state(&self, _: &MultiplexerMetadata, _: u32) -> Result<PaneState> {
         Ok(*self.state.lock().unwrap())
     }
@@ -339,7 +358,51 @@ async fn availability_and_guard_answer_typed_codes() {
         },
     )
     .unwrap();
-    assert_eq!(*fake.sent.lock().unwrap(), vec!["1", "hi"]);
+    app.terminal_input(
+        id,
+        &TerminalInput::Scroll {
+            direction: sessiontap_core::terminal::ScrollDirection::Up,
+            steps: 3,
+            col: Some(10),
+            row: Some(5),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        code(
+            &app.terminal_input(
+                id,
+                &TerminalInput::Scroll {
+                    direction: sessiontap_core::terminal::ScrollDirection::Down,
+                    steps: 0,
+                    col: None,
+                    row: None,
+                },
+            )
+            .unwrap_err()
+        ),
+        error_code::BAD_REQUEST
+    );
+    fake.set(|state| state.in_mode = true);
+    assert_eq!(
+        code(
+            &app.terminal_input(
+                id,
+                &TerminalInput::Scroll {
+                    direction: sessiontap_core::terminal::ScrollDirection::Down,
+                    steps: 1,
+                    col: None,
+                    row: None,
+                },
+            )
+            .unwrap_err()
+        ),
+        error_code::PANE_IN_MODE
+    );
+    assert_eq!(
+        *fake.sent.lock().unwrap(),
+        vec!["1", "hi", "scroll:up:3:Some(10):Some(5)"]
+    );
 }
 
 #[tokio::test]

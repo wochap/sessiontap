@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.sessiontap.android.data.AgentKey
 import dev.sessiontap.android.net.ConnState
 import dev.sessiontap.android.net.RpcException
+import dev.sessiontap.android.net.ScrollDirection
 import dev.sessiontap.android.net.TerminalErrors
 import dev.sessiontap.android.net.TerminalFrame
 import dev.sessiontap.android.net.TerminalHub
@@ -64,6 +65,7 @@ class TerminalViewModel(
     val sentCombo: StateFlow<String?> = _sentCombo
     val emulator = PaneEmulator()
     private val queue = Channel<Queued>(Channel.UNLIMITED)
+    private val scrollQueue = Channel<ScrollReq>(Channel.UNLIMITED)
     private var comboJob: Job? = null
 
     @Volatile private var stream: TerminalStream? = null
@@ -88,6 +90,7 @@ class TerminalViewModel(
         if (loop != null) return
         loop = scope.launch { run() }
         scope.launch { drain() }
+        scope.launch { drainScroll() }
     }
 
     private fun dispatch(event: TerminalEvent) = _state.update { reduce(it, event) }
@@ -326,6 +329,12 @@ class TerminalViewModel(
         _error.value = null
     }
 
+    /** Sends a remote scroll request on any live stream, without requiring `control` scope. */
+    fun scroll(direction: ScrollDirection, steps: Int, col: Int? = null, row: Int? = null) {
+        if (steps <= 0 || _state.value.phase !is TerminalPhase.Live) return
+        scrollQueue.trySend(ScrollReq(direction, steps.coerceAtMost(MAX_SCROLL_STEPS), col, row))
+    }
+
     private fun send(input: TerminalInput, onSent: () -> Unit = {}) {
         if (!inputEnabled) return
         queue.trySend(Queued(input, onSent))
@@ -364,6 +373,37 @@ class TerminalViewModel(
         }
     }
 
+    /** Sends queued scroll requests one at a time, coalescing same-direction steps up to [MAX_SCROLL_STEPS]. */
+    private suspend fun drainScroll() {
+        var held: ScrollReq? = null
+        while (true) {
+            var item = held ?: scrollQueue.receive()
+            held = null
+            while (item.steps < MAX_SCROLL_STEPS) {
+                val more = scrollQueue.tryReceive().getOrNull() ?: break
+                if (more.direction != item.direction) {
+                    held = more
+                    break
+                }
+                item = ScrollReq(
+                    direction = item.direction,
+                    steps = (item.steps + more.steps).coerceAtMost(MAX_SCROLL_STEPS),
+                    col = more.col ?: item.col,
+                    row = more.row ?: item.row,
+                )
+            }
+            val s = stream ?: continue
+            val h = client ?: continue
+            try {
+                h.scrollTerminal(s, item.direction, item.steps, item.col, item.row)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RpcException) {
+                // Scroll refusals (paused/offline/ended) are silent; banners already show state.
+            }
+        }
+    }
+
     /** Stops the stream; called when the user leaves the screen. */
     fun leave() {
         loop?.cancel()
@@ -380,6 +420,7 @@ class TerminalViewModel(
     companion object {
         const val CTRL_C_CONFIRM_MS = 2_500L
         const val SENT_COMBO_MS = 1_500L
+        const val MAX_SCROLL_STEPS = 20
         /** Output held while frozen, past which it is dropped and a fresh snapshot is fetched. */
         const val HOLD_CAP_BYTES = 1 shl 20
 
@@ -397,6 +438,8 @@ class TerminalViewModel(
 
 /** The connection can carry requests. */
 val ConnState.connected: Boolean get() = this is ConnState.Live || this is ConnState.NoAccess
+
+private data class ScrollReq(val direction: ScrollDirection, val steps: Int, val col: Int?, val row: Int?)
 
 private class Queued(val input: TerminalInput, val onSent: () -> Unit) {
     /** Plain character keys, which may share one request with neighbours. */
