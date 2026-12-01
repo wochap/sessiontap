@@ -89,7 +89,7 @@ While a pane is watched, the daemon SHALL push an input-state message whenever i
 - **THEN** the consumer receives an input-state message with reason `not_foreground` and keeps receiving the pane's output
 
 ### Requirement: Input supports named keys, typed characters, and pasted text
-An input request SHALL carry exactly one of: a sequence of keys, or a text paste. A key SHALL be either one of the named keys `up`, `down`, `left`, `right`, `escape`, `tab`, `back_tab`, `enter`, `space`, `backspace`, `ctrl_c`, `home`, `end`, `page_up`, `page_down`, `delete`, `f1` through `f12`, or exactly one printable character typed as a keystroke. A named key or a character MAY carry the modifier prefixes `ctrl+` and `alt+`, each at most once and in that order (for example `ctrl+r`, `alt+b`, `ctrl+left`, `ctrl+alt+x`). The pane SHALL receive the key with those modifiers held. Named keys SHALL be encoded for the pane's current keyboard modes. Keys in one request SHALL be delivered in request order. A text paste SHALL be delivered literally, as a bracketed paste when the application enabled bracketed paste, and SHALL be followed by an Enter key only when the request asks for it. A request with an unknown key name, an unknown or repeated modifier, a modifier with no key, an empty key sequence, or empty text SHALL fail with `bad_request` without writing to the pane.
+An input request SHALL carry exactly one of: a sequence of keys, a text paste, or a scroll request. A key SHALL be either one of the named keys `up`, `down`, `left`, `right`, `escape`, `tab`, `back_tab`, `enter`, `space`, `backspace`, `ctrl_c`, `home`, `end`, `page_up`, `page_down`, `delete`, `f1` through `f12`, or exactly one printable character typed as a keystroke. A named key or a character MAY carry the modifier prefixes `ctrl+` and `alt+`, each at most once and in that order (for example `ctrl+r`, `alt+b`, `ctrl+left`, `ctrl+alt+x`). The pane SHALL receive the key with those modifiers held. Named keys SHALL be encoded for the pane's current keyboard modes. Keys in one request SHALL be delivered in request order. A text paste SHALL be delivered literally, as a bracketed paste when the application enabled bracketed paste, and SHALL be followed by an Enter key only when the request asks for it. A request with an unknown key name, an unknown or repeated modifier, a modifier with no key, an empty key sequence, or empty text SHALL fail with `bad_request` without writing to the pane.
 
 #### Scenario: Answer an approval menu by digit
 - **WHEN** a consumer sends the key `1` while the agent shows a numbered approval menu
@@ -140,3 +140,22 @@ A stream SHALL end with exactly one ended message, after which the daemon closes
 #### Scenario: Watch until exit
 - **WHEN** the user runs `sessiontap terminal watch 7f3c` and the agent later exits
 - **THEN** the command prints a snapshot line, output lines, and a final ended line with reason `agent_exited`, then exits successfully
+
+### Requirement: Scroll requests scroll full-screen terminal applications
+A scroll input request SHALL carry `direction` (`up` or `down`), `steps` (`1`..`20`), and optional 1-based `col`/`row` (defaulting to center), subject to the foreground and `pane_in_mode` guard. With mouse reporting active, the daemon SHALL send `steps` SGR or X10 wheel events. With alternate screen active and no mouse reporting, it SHALL send `steps` `up` or `down` keys. Otherwise it SHALL succeed without writing to the pane.
+
+#### Scenario: Mouse-reporting TUI scrolls up
+- **WHEN** a consumer sends a scroll request with direction `up` and `steps: 3` while the agent has SGR mouse reporting enabled
+- **THEN** the pane receives three SGR mouse wheel-up sequences at the requested (or center) coordinates
+
+#### Scenario: Alternate-screen TUI without mouse reporting scrolls down
+- **WHEN** a consumer sends a scroll request with direction `down` and `steps: 2` while the pane is on the alternate screen without mouse reporting
+- **THEN** the pane receives two `down` key presses
+
+#### Scenario: Normal shell ignores scroll safely
+- **WHEN** a consumer sends a scroll request while neither mouse reporting nor the alternate screen is active
+- **THEN** the daemon succeeds without writing any bytes to the pane and without entering tmux copy mode
+
+#### Scenario: Invalid step count is rejected
+- **WHEN** a consumer sends a scroll request with `steps: 0` or `steps: 21`
+- **THEN** the daemon answers `bad_request` and writes nothing to the pane

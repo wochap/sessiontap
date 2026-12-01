@@ -105,3 +105,22 @@ Terminal streams SHALL depend on the `watch` scope for the scope-withdrawn rule 
 #### Scenario: Re-pair drops watch
 - **WHEN** a device with an open stream is re-paired with `read` only
 - **THEN** its connection closes with `4403` and the source releases the stream
+
+### Requirement: Watchers can scroll full-screen terminals
+A device with effective `watch` scope SHALL send `terminal.scroll` on an open stream it owns, carrying `stream`, `direction` (`up` or `down`), `steps` (`1`..`20`), and optional `col`/`row`. The hub SHALL forward it over the source's control channel, where the daemon SHALL apply the `terminal-stream` scroll and guard rules. Each request SHALL return success or the refusal error code without retry or queuing.
+
+#### Scenario: Watch-only device scrolls a TUI
+- **WHEN** a device with `watch` (and without `control`) sends `terminal.scroll` for its open stream
+- **THEN** the hub forwards the scroll request to the source daemon and answers success
+
+#### Scenario: Device without watch cannot scroll
+- **WHEN** a device with only `read` scope sends `terminal.scroll`
+- **THEN** the hub answers `forbidden` and forwards nothing
+
+#### Scenario: Scroll rejected for another device's stream
+- **WHEN** a device sends `terminal.scroll` naming a stream ID opened by a different connection
+- **THEN** the hub refuses the request without forwarding it to the source
+
+#### Scenario: Malformed scroll request
+- **WHEN** a device sends `terminal.scroll` with a missing direction or `steps: 0`
+- **THEN** the hub answers `bad_request` and forwards nothing
