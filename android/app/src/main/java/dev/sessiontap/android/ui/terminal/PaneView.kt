@@ -214,24 +214,35 @@ internal class TwoFingerTracker(
     var mode: TwoFingerMode = TwoFingerMode.Undecided
         private set
     private var accumDist = 0f
-    private var accumY = 0f
+    private var accumY0 = 0f
+    private var accumY1 = 0f
     private var scrollResidue = 0f
 
     fun reset() {
         mode = TwoFingerMode.Undecided
         accumDist = 0f
-        accumY = 0f
+        accumY0 = 0f
+        accumY1 = 0f
         scrollResidue = 0f
     }
 
-    fun onMove(prevDist: Float, currDist: Float, deltaCentroidY: Float): TwoFingerAction? {
-        val dDist = currDist - prevDist
-        accumDist += dDist
-        accumY += deltaCentroidY
+    fun onMove(prevDist: Float, currDist: Float, dy0: Float, dy1: Float): TwoFingerAction? {
+        val deltaCentroidY = (dy0 + dy1) / 2f
+        accumDist += currDist - prevDist
+        accumY0 += dy0
+        accumY1 += dy1
+        val accumY = (accumY0 + accumY1) / 2f
         val wasUndecided = mode == TwoFingerMode.Undecided
         if (wasUndecided) {
-            if (abs(accumY) < touchSlop && abs(accumDist) < touchSlop) return null
-            mode = if (abs(accumY) > abs(accumDist) * 1.2f) TwoFingerMode.Scroll else TwoFingerMode.Pinch
+            val pinchSlop = touchSlop * 1.5f
+            val sameVerticalDir = accumY0 * accumY1 > 0f
+            mode = when {
+                sameVerticalDir && abs(accumY) >= touchSlop && abs(accumDist) < abs(accumY) * 1.5f -> TwoFingerMode.Scroll
+                abs(accumDist) >= pinchSlop && abs(accumDist) > abs(accumY) -> TwoFingerMode.Pinch
+                abs(accumY) >= touchSlop && abs(accumY) >= abs(accumDist) -> TwoFingerMode.Scroll
+                else -> TwoFingerMode.Undecided
+            }
+            if (mode == TwoFingerMode.Undecided) return null
             if (mode == TwoFingerMode.Scroll) scrollResidue = accumY
         }
         return when (mode) {
@@ -545,6 +556,9 @@ fun PaneView(
                                 var oneFingerDrag = false
                                 var oneFingerAccum = Offset.Zero
                                 var twoFingerSeen = false
+                                var pairIds: Pair<Long, Long>? = null
+                                var lastPos0 = Offset.Zero
+                                var lastPos1 = Offset.Zero
                                 val tracker = TwoFingerTracker(slop, maxOf(lineHState.value, scrollStepMinPx))
                                 while (true) {
                                     val event = awaitPointerEvent()
@@ -554,10 +568,21 @@ fun PaneView(
                                         twoFingerSeen = true
                                         val p0 = pressed[0]
                                         val p1 = pressed[1]
-                                        val prevDist = (p0.previousPosition - p1.previousPosition).getDistance()
+                                        val ids = p0.id.value to p1.id.value
+                                        if (pairIds != ids) {
+                                            // Anchor on the first frame this 2-finger pair appears so touchdown jitter is ignored.
+                                            pairIds = ids
+                                            lastPos0 = p0.position
+                                            lastPos1 = p1.position
+                                            continue
+                                        }
+                                        val prevDist = (lastPos0 - lastPos1).getDistance()
                                         val currDist = (p0.position - p1.position).getDistance()
-                                        val deltaY = ((p0.position.y + p1.position.y) - (p0.previousPosition.y + p1.previousPosition.y)) / 2f
-                                        when (val action = tracker.onMove(prevDist, currDist, deltaY)) {
+                                        val dy0 = p0.position.y - lastPos0.y
+                                        val dy1 = p1.position.y - lastPos1.y
+                                        lastPos0 = p0.position
+                                        lastPos1 = p1.position
+                                        when (val action = tracker.onMove(prevDist, currDist, dy0, dy1)) {
                                             is TwoFingerAction.Zoom -> {
                                                 val fit = fitPxState.value
                                                 val read = readPxState.value
@@ -578,24 +603,27 @@ fun PaneView(
                                         if (tracker.mode != TwoFingerMode.Undecided) {
                                             pressed.forEach { it.consume() }
                                         }
-                                    } else if (!twoFingerSeen) {
-                                        val change = pressed[0]
-                                        val delta = change.positionChange()
-                                        if (!oneFingerDrag) {
-                                            oneFingerAccum += delta
-                                            if (oneFingerAccum.getDistance() > slop) {
-                                                oneFingerDrag = true
+                                    } else {
+                                        pairIds = null
+                                        if (!twoFingerSeen) {
+                                            val change = pressed[0]
+                                            val delta = change.positionChange()
+                                            if (!oneFingerDrag) {
+                                                oneFingerAccum += delta
+                                                if (oneFingerAccum.getDistance() > slop) {
+                                                    oneFingerDrag = true
+                                                }
                                             }
-                                        }
-                                        if (oneFingerDrag && delta != Offset.Zero) {
-                                            if (delta.x != 0f) {
-                                                view.offsetX = (view.offsetX - delta.x).coerceIn(0f, maxXState.value)
-                                                view.lastManualPan = System.currentTimeMillis()
+                                            if (oneFingerDrag && delta != Offset.Zero) {
+                                                if (delta.x != 0f) {
+                                                    view.offsetX = (view.offsetX - delta.x).coerceIn(0f, maxXState.value)
+                                                    view.lastManualPan = System.currentTimeMillis()
+                                                }
+                                                if (delta.y != 0f) {
+                                                    view.scrollPx = (view.scrollPx + delta.y).coerceIn(0f, maxScrollState.value)
+                                                }
+                                                change.consume()
                                             }
-                                            if (delta.y != 0f) {
-                                                view.scrollPx = (view.scrollPx + delta.y).coerceIn(0f, maxScrollState.value)
-                                            }
-                                            change.consume()
                                         }
                                     }
                                 }
